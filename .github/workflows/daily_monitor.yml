@@ -3,7 +3,7 @@ name: Daily Index Bias Monitor
 on:
   schedule:
     # UTC 10:30 = 北京时间 18:30（周一至周五，确保 baostock 日线已更新）
-    - cron: '30 10 * * 1-5'
+    - cron: '30 10 * * 1-6'
   workflow_dispatch: # 允许在网页端随时手动点击运行
 
 permissions:
