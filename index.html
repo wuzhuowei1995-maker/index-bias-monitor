@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>五大指数偏离分位监控</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:#f8f9fa; color:#202124; margin:0; padding:20px; }
+  .wrap { max-width:1080px; margin:0 auto; background:#fff; border-radius:12px; padding:24px; box-shadow:0 2px 10px rgba(0,0,0,0.06); }
+  h1 { margin:0 0 6px; font-size:22px; }
+  .meta { color:#5f6368; font-size:13px; margin-bottom:16px; }
+  .banner { padding:14px 16px; border-radius:8px; border-left:4px solid #f9ab00; background:#fff4e5; font-size:15px; margin-bottom:18px; line-height:1.6; }
+  .table-wrap { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; font-size:14px; white-space:nowrap; }
+  th, td { padding:12px 10px; text-align:left; border-bottom:1px solid #eceff1; }
+  th { background:#f8f9fa; color:#5f6368; font-weight:600; font-size:13px; }
+  .sub { font-size:12px; color:#80868b; margin-top:2px; }
+  .badge { display:inline-block; padding:4px 10px; border-radius:999px; font-size:13px; font-weight:600; }
+  .foot { margin-top:16px; font-size:12px; color:#80868b; line-height:1.6; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>五大指数收盘偏离分位监控</h1>
+  <div class="meta">更新时间：2026-12-11 06:00:46（北京时间） | 口径：250日均线全历史扩张分位 | 仅含 3 种状态：可加仓 / 暂停不动 / 开始止盈</div>
+  <div class="banner">⚡ 今日需关注：<b>中证500</b>：可加仓（现价 6561.45，分位 10.97%） &nbsp;|&nbsp; <b>中证1000</b>：可加仓（现价 6188.10，分位 8.13%） &nbsp;|&nbsp; <b>创业板指</b>：可加仓（现价 2339.31，分位 0.50%）</div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>标的</th><th>操作状态</th><th>最新收盘</th><th>MA250偏离</th>
+          <th>全历史分位</th><th>参考均价</th><th>浮盈亏</th><th>加仓参考价</th><th>止盈参考价</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><b>沪深300</b><div class="sub">sh.000300</div></td>
+          <td><span class="badge" style="background:#f1f3f4;color:#5f6368;border:1px solid #dadce0;">⏸️ 暂停不动</span></td>
+          <td><b>4016.95</b><div class="sub">2026-12-10</div></td>
+          <td style="color:#188038;font-weight:600;">-12.19%</td>
+          <td><b>15.07%</b><div class="sub">10%启 / 15%停</div></td>
+          <td>3946.44</td>
+          <td style="color:#d93025;font-weight:600;">+1.79%</td>
+          <td>≤ 4016.12 (15%)</td>
+          <td>≥ 4648.69 (50%且盈利)</td>
+        </tr>
+        
+        <tr>
+          <td><b>中证500</b><div class="sub">sh.000905</div></td>
+          <td><span class="badge" style="background:#fce8e6;color:#c5221f;border:1px solid #f5c2c0;">🔴 可加仓</span></td>
+          <td><b>6561.45</b><div class="sub">2026-12-10</div></td>
+          <td style="color:#188038;font-weight:600;">-15.45%</td>
+          <td><b>10.97%</b><div class="sub">10%启 / 15%停</div></td>
+          <td>6441.84</td>
+          <td style="color:#d93025;font-weight:600;">+1.86%</td>
+          <td>≤ 6811.85 (15%)</td>
+          <td>≥ 8028.05 (50%且盈利)</td>
+        </tr>
+        
+        <tr>
+          <td><b>中证1000</b><div class="sub">sh.000852</div></td>
+          <td><span class="badge" style="background:#fce8e6;color:#c5221f;border:1px solid #f5c2c0;">🔴 可加仓</span></td>
+          <td><b>6188.10</b><div class="sub">2026-12-10</div></td>
+          <td style="color:#188038;font-weight:600;">-19.46%</td>
+          <td><b>8.13%</b><div class="sub">5%启 / 10%停</div></td>
+          <td>6121.55</td>
+          <td style="color:#d93025;font-weight:600;">+1.09%</td>
+          <td>≤ 6327.49 (10%)</td>
+          <td>≥ 8005.52 (50%且盈利)</td>
+        </tr>
+        
+        <tr>
+          <td><b>创业板指</b><div class="sub">sz.399006</div></td>
+          <td><span class="badge" style="background:#fce8e6;color:#c5221f;border:1px solid #f5c2c0;">🔴 可加仓</span></td>
+          <td><b>2339.31</b><div class="sub">2026-12-10</div></td>
+          <td style="color:#188038;font-weight:600;">-29.76%</td>
+          <td><b>0.50%</b><div class="sub">1%启 / 5%停</div></td>
+          <td>2409.29</td>
+          <td style="color:#188038;font-weight:600;">-2.90%</td>
+          <td>≤ 2660.88 (5%)</td>
+          <td>≥ 3329.75 (50%且盈利)</td>
+        </tr>
+        
+        <tr>
+          <td><b>中概互联ETF</b><div class="sub">sh.513050</div></td>
+          <td><span class="badge" style="background:#f1f3f4;color:#5f6368;border:1px solid #dadce0;">⏸️ 暂停不动</span></td>
+          <td><b>0.880</b><div class="sub">2026-12-10</div></td>
+          <td style="color:#188038;font-weight:600;">-25.22%</td>
+          <td><b>8.78%</b><div class="sub">5%启 / 5%停</div></td>
+          <td>0.896</td>
+          <td style="color:#188038;font-weight:600;">-1.74%</td>
+          <td>≤ 0.846 (5%)</td>
+          <td>≥ 1.174 (50%且盈利)</td>
+        </tr>
+        </tbody>
+    </table>
+  </div>
+  <div class="foot">
+    规则速览：跌破对应分位 → <b>可加仓</b>；突破对应分位或未盈利 → <b>暂停不动</b>；分位 ≥ 50% 且现价高于均价 → <b>开始止盈</b>（红涨绿跌）。
+  </div>
+</div>
+</body>
+</html>
