@@ -1,4 +1,5 @@
 import os
+import json
 from datetime import datetime, timezone, timedelta
 import baostock as bs
 import yfinance as yf
@@ -6,24 +7,7 @@ import pandas as pd
 import numpy as np
 
 # ==========================================
-# 1. 【日常唯一需要维护的区域】7大ETF实盘持仓登记表
-# ==========================================
-# 规则：
-#   - 当前空仓：填 None
-#   - 当前持仓：填 {"cost": 你的ETF真实均价, "last_date": "最后一次买入日期"}
-#   - 全部清仓后：改回 None
-MY_POSITIONS = {
-    "510300": None,  # 沪深300ETF  示例: {"cost": 3.950, "last_date": "2026-11-25"}
-    "510500": None,  # 中证500ETF
-    "512100": None,  # 中证1000ETF
-    "159915": None,  # 创业板ETF
-    "513050": None,  # 中概互联ETF
-    "SPY":    None,  # 标普500ETF  示例: {"cost": 580.50, "last_date": "2026-12-01"}
-    "QQQ":    None,  # 纳指100ETF
-}
-
-# ==========================================
-# 2. A股与中概参数（底层指数算全历史分位，自动折算为ETF价格）
+# 1. A股与中概参数（底层指数算全历史分位，自动折算为ETF价格）
 # ==========================================
 CN_WATCHLIST = [
     {
@@ -64,7 +48,7 @@ CN_WATCHLIST = [
 ]
 
 # ==========================================
-# 3. 美股宽基参数（直接基于 SPY / QQQ 全历史，耐心等 80/90 止盈）
+# 2. 美股宽基参数（直接基于 SPY / QQQ 全历史，耐心等 80/90 止盈）
 # ==========================================
 US_WATCHLIST = [
     {
@@ -114,8 +98,7 @@ def fetch_series(bs_code, yf_code, start_date, adj_flag, bs_ok):
     return df.dropna().sort_values("date").reset_index(drop=True)
 
 
-def evaluate_cn_target(cfg, bs_ok):
-    # 1. 拉取底层指数全历史算分位
+def build_cn_payload(cfg, bs_ok):
     idx_df = fetch_series(cfg["idx_bs"], cfg["idx_yf"], cfg["start"], cfg["idx_adj"], bs_ok)
     idx_df["ma250"] = idx_df["close"].rolling(MA_WINDOW).mean()
     idx_df["bias"] = (idx_df["close"] - idx_df["ma250"]) / idx_df["ma250"] * 100
@@ -126,13 +109,9 @@ def evaluate_cn_target(cfg, bs_ok):
     valid = idx_df.dropna(subset=["bias_pct"]).reset_index(drop=True)
 
     last_row = valid.iloc[-1]
-    last_dt = last_row["date"].strftime("%Y-%m-%d")
     idx_px = float(last_row["close"])
     idx_ma = float(last_row["ma250"])
-    last_bias = float(last_row["bias"])
-    last_pct = float(last_row["bias_pct"])
 
-    # 2. 拉取对应 ETF 最新价格（用于实盘折算与均价对比）
     if cfg["etf_bs"] == cfg["idx_bs"]:
         etf_px = idx_px
     else:
@@ -140,188 +119,73 @@ def evaluate_cn_target(cfg, bs_ok):
         etf_df = fetch_series(cfg["etf_bs"], cfg["etf_yf"], recent_start, "2", bs_ok)
         etf_px = float(etf_df["close"].iloc[-1])
 
-    # 指数点位 -> ETF 价格折算函数
     def to_etf_px(pct_level):
         target_bias = np.percentile(idx_df["bias"], pct_level)
         target_idx = idx_ma * (1.0 + target_bias / 100.0)
-        return etf_px * (target_idx / idx_px)
+        return round(etf_px * (target_idx / idx_px), cfg["dec"])
 
-    d = cfg["dec"]
-    px_start = to_etf_px(cfg["start_th"])
-    px_add = to_etf_px(cfg["add_th"])
-
-    pos = MY_POSITIONS.get(cfg["etf_key"])
-    if not pos or not pos.get("cost"):
-        status = "可加仓" if last_pct <= cfg["start_th"] else "暂停不动"
-        cost_str, pnl, pnl_str = "空仓", None, "-"
-        buy_ref = f"≤ {px_start:.{d}f} (跌破{cfg['start_th']:.0f}%)"
-        tp_ref = " ｜ ".join(f"{t}%≥{to_etf_px(t):.{d}f}" for t in cfg["tp_refs"])
-    else:
-        avg_cost = float(pos["cost"])
-        last_buy_dt = pd.to_datetime(pos["last_date"])
-        after_df = valid[valid["date"] > last_buy_dt]
-
-        days_since = len(after_df)
-        has_rearmed = bool((after_df["bias_pct"] > cfg["add_th"]).any()) if days_since > 0 else False
-        cd_ok = (days_since >= cfg["cooldown"])
-        step_px = avg_cost * (1.0 - cfg["step_drop"] / 100.0)
-        drop_ok = (etf_px <= step_px) if cfg["step_drop"] > 0 else True
-
-        pnl = (etf_px / avg_cost - 1.0) * 100.0
-        cost_str = f"{avg_cost:.{d}f}"
-        pnl_str = f"{pnl:+.2f}%"
-
-        if last_pct >= cfg["tp_trigger"] and etf_px > avg_cost:
-            status = "开始止盈"
-        elif last_pct <= cfg["add_th"] and has_rearmed and cd_ok and drop_ok:
-            status = "可加仓"
-        else:
-            status = "暂停不动"
-
-        eff_buy_px = min(px_add, step_px) if cfg["step_drop"] > 0 else px_add
-        if has_rearmed and cd_ok:
-            buy_ref = f"≤ {eff_buy_px:.{d}f} (已武装)"
-        elif not has_rearmed:
-            buy_ref = f"需先站上{cfg['add_th']:.0f}%武装 (≤{eff_buy_px:.{d}f})"
-        else:
-            buy_ref = f"冷却剩{cfg['cooldown'] - days_since}日 (≤{eff_buy_px:.{d}f})"
-
-        tp_parts = []
-        for t in cfg["tp_refs"]:
-            t_px = max(to_etf_px(t), avg_cost)  # 盈利保护：不低于实盘均价
-            tp_parts.append(f"{t}%≥{t_px:.{d}f}")
-        tp_ref = " ｜ ".join(tp_parts)
+    # 保留近 250 个交易日的 [日期, 分位]，供网页端实时校验“买入后是否站上暂停线”及冷却期
+    recent = valid.tail(250)
+    history = [
+        [d.strftime("%Y-%m-%d"), round(float(p), 2)]
+        for d, p in zip(recent["date"], recent["bias_pct"])
+    ]
 
     return {
+        "market": "CN",
+        "key": cfg["etf_key"],
         "name": cfg["name"],
-        "code": cfg["etf_key"],
-        "date": last_dt,
-        "close": f"{etf_px:.{d}f}",
-        "bias": last_bias,
-        "bias_str": f"{last_bias:+.2f}%",
-        "pct_str": f"{last_pct:.2f}%",
-        "rule": f"{cfg['start_th']:.0f}%启 / {cfg['add_th']:.0f}%停",
-        "cost": cost_str,
-        "pnl": pnl,
-        "pnl_str": pnl_str,
-        "status": status,
-        "buy_ref": buy_ref,
-        "tp_ref": tp_ref,
+        "date": last_row["date"].strftime("%Y-%m-%d"),
+        "close": round(etf_px, cfg["dec"]),
+        "bias": round(float(last_row["bias"]), 2),
+        "pct": round(float(last_row["bias_pct"]), 2),
+        "dec": cfg["dec"],
+        "start_th": cfg["start_th"],
+        "add_th": cfg["add_th"],
+        "cooldown": cfg["cooldown"],
+        "step_drop": cfg["step_drop"],
+        "tp_trigger": cfg["tp_trigger"],
+        "px_start": to_etf_px(cfg["start_th"]),
+        "px_add": to_etf_px(cfg["add_th"]),
+        "tp_prices": [{"pct": t, "px": to_etf_px(t)} for t in cfg["tp_refs"]],
+        "history": history,
     }
 
 
-def evaluate_us_target(cfg):
+def build_us_payload(cfg):
     df = fetch_series(None, cfg["yf"], cfg["start"], None, False)
     df["ma250"] = df["close"].rolling(MA_WINDOW).mean()
     df["bias"] = (df["close"] - df["ma250"]) / df["ma250"] * 100
     df = df.dropna(subset=["bias"]).reset_index(drop=True)
 
-    d = cfg["dec"]
     last_row = df.iloc[-1]
-    last_dt = last_row["date"].strftime("%Y-%m-%d")
     etf_px = float(last_row["close"])
     etf_ma = float(last_row["ma250"])
     last_bias = float(last_row["bias"])
     last_pct = float((df["bias"] <= last_bias).mean() * 100.0)
 
     def to_px(pct_level):
-        return etf_ma * (1.0 + np.percentile(df["bias"], pct_level) / 100.0)
-
-    pos = MY_POSITIONS.get(cfg["etf_key"])
-    if not pos or not pos.get("cost"):
-        cost_str, pnl, pnl_str = "空仓", None, "-"
-        if last_pct <= cfg["buy_th"]:
-            status = "可以抄底"
-        elif last_pct >= cfg["tp_trigger"]:
-            status = "逐步止盈"
-        else:
-            status = "正常持有"
-
-        buy_ref = " ｜ ".join(f"{t}%≤{to_px(t):.{d}f}" for t in cfg["buy_refs"])
-        tp_ref = " ｜ ".join(f"{t}%≥{to_px(t):.{d}f}" for t in cfg["tp_refs"])
-    else:
-        avg_cost = float(pos["cost"])
-        pnl = (etf_px / avg_cost - 1.0) * 100.0
-        cost_str = f"{avg_cost:.{d}f}"
-        pnl_str = f"{pnl:+.2f}%"
-        step_px = avg_cost * (1.0 - cfg["step_drop"] / 100.0)
-
-        if last_pct >= cfg["tp_trigger"] and etf_px > avg_cost:
-            status = "逐步止盈"
-        elif last_pct <= cfg["buy_th"] and etf_px <= step_px:
-            status = "可以抄底"
-        else:
-            status = "正常持有"
-
-        buy_parts = [f"阶梯≤{step_px:.{d}f}(-{cfg['step_drop']:.0f}%)"] + [
-            f"{t}%≤{to_px(t):.{d}f}" for t in cfg["buy_refs"]
-        ]
-        buy_ref = " ｜ ".join(buy_parts)
-        tp_ref = " ｜ ".join(f"{t}%≥{max(to_px(t), avg_cost):.{d}f}" for t in cfg["tp_refs"])
+        return round(etf_ma * (1.0 + np.percentile(df["bias"], pct_level) / 100.0), cfg["dec"])
 
     return {
+        "market": "US",
+        "key": cfg["etf_key"],
         "name": cfg["name"],
-        "code": cfg["etf_key"],
-        "date": last_dt,
-        "close": f"{etf_px:.{d}f}",
-        "bias": last_bias,
-        "bias_str": f"{last_bias:+.2f}%",
-        "pct_str": f"{last_pct:.2f}%",
-        "rule": f"≤{cfg['buy_th']:.0f}%抄底 / ≥{cfg['tp_trigger']:.0f}%止盈",
-        "cost": cost_str,
-        "pnl": pnl,
-        "pnl_str": pnl_str,
-        "status": status,
-        "buy_ref": buy_ref,
-        "tp_ref": tp_ref,
+        "date": last_row["date"].strftime("%Y-%m-%d"),
+        "close": round(etf_px, cfg["dec"]),
+        "bias": round(last_bias, 2),
+        "pct": round(last_pct, 2),
+        "dec": cfg["dec"],
+        "buy_th": cfg["buy_th"],
+        "step_drop": cfg["step_drop"],
+        "tp_trigger": cfg["tp_trigger"],
+        "buy_prices": [{"pct": t, "px": to_px(t)} for t in cfg["buy_refs"]],
+        "tp_prices": [{"pct": t, "px": to_px(t)} for t in cfg["tp_refs"]],
     }
 
 
-def render_html(cn_records, us_records, update_time):
-    badge_map = {
-        "可加仓":   ("background:#fce8e6;color:#c5221f;border:1px solid #f5c2c0;", "🔴 可加仓"),
-        "可以抄底": ("background:#fce8e6;color:#c5221f;border:1px solid #f5c2c0;", "🔴 可以抄底"),
-        "暂停不动": ("background:#f1f3f4;color:#5f6368;border:1px solid #dadce0;", "⏸️ 暂停不动"),
-        "正常持有": ("background:#f1f3f4;color:#5f6368;border:1px solid #dadce0;", "⏸️ 正常持有"),
-        "开始止盈": ("background:#e6f4ea;color:#137333;border:1px solid #b7dfbf;", "🟢 开始止盈"),
-        "逐步止盈": ("background:#e6f4ea;color:#137333;border:1px solid #b7dfbf;", "🟢 逐步止盈"),
-    }
-
-    action_items = (
-        [r for r in cn_records if r["status"] != "暂停不动"] +
-        [r for r in us_records if r["status"] != "正常持有"]
-    )
-    if action_items:
-        banner_bg, banner_border = "#fff4e5", "#f9ab00"
-        lines = " &nbsp;|&nbsp; ".join(
-            f"<b>{r['name']}</b>：{r['status']}（现价 {r['close']}，分位 {r['pct_str']}）"
-            for r in action_items
-        )
-        banner_text = f"⚡ 今日需关注：{lines}"
-    else:
-        banner_bg, banner_border = "#f1f3f4", "#bdc1c6"
-        banner_text = "✅ 今日 7 只 ETF 均无操作信号，按兵不动即可。"
-
-    def build_rows(records):
-        html_rows = ""
-        for r in records:
-            style, label = badge_map[r["status"]]
-            bias_color = "#d93025" if r["bias"] >= 0 else "#188038"
-            pnl_color = "#5f6368" if r["pnl"] is None else ("#d93025" if r["pnl"] >= 0 else "#188038")
-            html_rows += f"""
-            <tr>
-              <td><b>{r['name']}</b><div class="sub">{r['code']}</div></td>
-              <td><span class="badge" style="{style}">{label}</span></td>
-              <td><b>{r['close']}</b><div class="sub">{r['date']}</div></td>
-              <td style="color:{bias_color};font-weight:600;">{r['bias_str']}</td>
-              <td><b>{r['pct_str']}</b><div class="sub">{r['rule']}</div></td>
-              <td>{r['cost']}</td>
-              <td style="color:{pnl_color};font-weight:600;">{r['pnl_str']}</td>
-              <td>{r['buy_ref']}</td>
-              <td>{r['tp_ref']}</td>
-            </tr>
-            """
-        return html_rows
+def render_html(cn_data, us_data, update_time):
+    payload_json = json.dumps({"cn": cn_data, "us": us_data}, ensure_ascii=False)
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -330,26 +194,33 @@ def render_html(cn_records, us_records, update_time):
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>中美七大ETF收盘偏离分位监控</title>
 <style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:#f8f9fa; color:#202124; margin:0; padding:20px; }}
-  .wrap {{ max-width:1240px; margin:0 auto; background:#fff; border-radius:12px; padding:24px; box-shadow:0 2px 10px rgba(0,0,0,0.06); }}
-  h1 {{ margin:0 0 6px; font-size:22px; }}
-  h2 {{ margin:26px 0 10px; font-size:16px; color:#3c4043; border-left:3px solid #1a73e8; padding-left:10px; }}
-  .meta {{ color:#5f6368; font-size:13px; margin-bottom:16px; }}
-  .banner {{ padding:14px 16px; border-radius:8px; border-left:4px solid {banner_border}; background:{banner_bg}; font-size:15px; margin-bottom:18px; line-height:1.6; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:#f8f9fa; color:#202124; margin:0; padding:16px; }}
+  .wrap {{ max-width:1280px; margin:0 auto; background:#fff; border-radius:12px; padding:22px; box-shadow:0 2px 10px rgba(0,0,0,0.06); }}
+  h1 {{ margin:0 0 6px; font-size:21px; }}
+  h2 {{ margin:24px 0 10px; font-size:15.5px; color:#3c4043; border-left:3px solid #1a73e8; padding-left:10px; }}
+  .meta {{ color:#5f6368; font-size:13px; margin-bottom:14px; }}
+  .banner {{ padding:13px 16px; border-radius:8px; font-size:14.5px; margin-bottom:16px; line-height:1.6; }}
   .table-wrap {{ overflow-x:auto; }}
   table {{ width:100%; border-collapse:collapse; font-size:13.5px; white-space:nowrap; }}
-  th, td {{ padding:12px 10px; text-align:left; border-bottom:1px solid #eceff1; }}
-  th {{ background:#f8f9fa; color:#5f6368; font-weight:600; font-size:13px; }}
+  th, td {{ padding:11px 9px; text-align:left; border-bottom:1px solid #eceff1; vertical-align:middle; }}
+  th {{ background:#f8f9fa; color:#5f6368; font-weight:600; font-size:12.5px; }}
   .sub {{ font-size:12px; color:#80868b; margin-top:2px; }}
-  .badge {{ display:inline-block; padding:4px 10px; border-radius:999px; font-size:13px; font-weight:600; }}
+  .badge {{ display:inline-block; padding:4px 10px; border-radius:999px; font-size:12.5px; font-weight:600; }}
+  .cost-box {{ display:flex; flex-direction:column; gap:4px; }}
+  .inp-row {{ display:flex; align-items:center; gap:4px; }}
+  input[type="number"] {{ width:78px; padding:4px 6px; border:1px solid #dadce0; border-radius:6px; font-size:13px; color:#202124; }}
+  input[type="date"] {{ width:112px; padding:3px 5px; border:1px solid #dadce0; border-radius:6px; font-size:11.5px; color:#5f6368; }}
+  input:focus {{ outline:none; border-color:#1a73e8; background:#f8fbff; }}
+  .clear-btn {{ border:none; background:#f1f3f4; color:#5f6368; border-radius:4px; padding:3px 6px; font-size:11px; cursor:pointer; }}
+  .clear-btn:hover {{ background:#e0e0e0; }}
   .foot {{ margin-top:18px; font-size:12px; color:#80868b; line-height:1.7; }}
 </style>
 </head>
 <body>
 <div class="wrap">
   <h1>中美七大 ETF 收盘偏离分位监控</h1>
-  <div class="meta">更新时间：{update_time}（北京时间） | 口径：250日均线全历史扩张分位 · 价格全部锚定实盘ETF（红涨绿跌）</div>
-  <div class="banner">{banner_text}</div>
+  <div class="meta">数据更新：{update_time}（北京时间） | 直接在下方输入实盘均价，自动保存在当前浏览器并实时重算（红涨绿跌）</div>
+  <div id="banner" class="banner"></div>
 
   <h2>一、A股与中概 ETF（波段止盈：50%先跑一部分，80% / 90%继续）</h2>
   <div class="table-wrap">
@@ -357,10 +228,10 @@ def render_html(cn_records, us_records, update_time):
       <thead>
         <tr>
           <th>ETF标的</th><th>操作状态</th><th>ETF收盘价</th><th>MA250偏离</th>
-          <th>全历史分位</th><th>实盘均价</th><th>浮盈亏</th><th>加仓参考价(ETF)</th><th>分批止盈参考价(50%/80%/90%)</th>
+          <th>全历史分位</th><th>实盘均价 / 上次买入日</th><th>浮盈亏</th><th>加仓参考价(ETF)</th><th>分批止盈参考价(50%/80%/90%)</th>
         </tr>
       </thead>
-      <tbody>{build_rows(cn_records)}</tbody>
+      <tbody id="cn-tbody"></tbody>
     </table>
   </div>
 
@@ -373,14 +244,219 @@ def render_html(cn_records, us_records, update_time):
           <th>全历史分位</th><th>实盘均价</th><th>浮盈亏</th><th>抄底/加仓参考价(ETF)</th><th>逐步止盈参考价(80%/90%)</th>
         </tr>
       </thead>
-      <tbody>{build_rows(us_records)}</tbody>
+      <tbody id="us-tbody"></tbody>
     </table>
   </div>
 
   <div class="foot">
-    操作说明：在券商成交后，更新 <code>monitor.py</code> 顶部 <code>MY_POSITIONS</code>（直接填 ETF 真实均价与最后买入日，清仓改回 <code>None</code>）。所有止盈参考价均内置盈利保护（不低于实盘均价）。
+    使用说明：填入均价即视为持仓，清空均价即视为<b>空仓</b>。A股若填入「上次买入日」，系统会自动核对买入后是否站上暂停线重新武装及冷却期；所有止盈参考价均自动内置盈利保护（不低于你的实盘均价）。
   </div>
 </div>
+
+<script>
+const DATA = {payload_json};
+const STORAGE_KEY = "etf_bias_monitor_positions_v1";
+
+function loadPositions() {{
+  try {{ return JSON.parse(localStorage.getItem(STORAGE_KEY) || "{{}}"); }}
+  catch (e) {{ return {{}}; }}
+}}
+
+function savePosition(key, field, value) {{
+  const pos = loadPositions();
+  if (!pos[key]) pos[key] = {{ cost: "", date: "" }};
+  pos[key][field] = value;
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(pos));
+  renderAll();
+}}
+
+function clearPosition(key) {{
+  const pos = loadPositions();
+  delete pos[key];
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(pos));
+  renderAll();
+}}
+
+const BADGES = {{
+  "可加仓":   ["background:#fce8e6;color:#c5221f;border:1px solid #f5c2c0;", "🔴 可加仓"],
+  "可以抄底": ["background:#fce8e6;color:#c5221f;border:1px solid #f5c2c0;", "🔴 可以抄底"],
+  "暂停不动": ["background:#f1f3f4;color:#5f6368;border:1px solid #dadce0;", "⏸️ 暂停不动"],
+  "正常持有": ["background:#f1f3f4;color:#5f6368;border:1px solid #dadce0;", "⏸️ 正常持有"],
+  "开始止盈": ["background:#e6f4ea;color:#137333;border:1px solid #b7dfbf;", "🟢 开始止盈"],
+  "逐步止盈": ["background:#e6f4ea;color:#137333;border:1px solid #b7dfbf;", "🟢 逐步止盈"],
+}};
+
+function evalCN(item, saved) {{
+  const cost = parseFloat(saved?.cost);
+  const lastDate = saved?.date || "";
+  const d = item.dec;
+  const hasCost = !isNaN(cost) && cost > 0;
+
+  let status, pnl = null, pnlStr = "-", buyRef, tpRef;
+
+  if (!hasCost) {{
+    status = item.pct <= item.start_th ? "可加仓" : "暂停不动";
+    buyRef = `≤ ${{item.px_start.toFixed(d)}} (跌破${{item.start_th}}%)`;
+    tpRef = item.tp_prices.map(t => `${{t.pct}}%≥${{t.px.toFixed(d)}}`).join(" ｜ ");
+  }} else {{
+    pnl = (item.close / cost - 1) * 100;
+    pnlStr = (pnl >= 0 ? "+" : "") + pnl.toFixed(2) + "%";
+
+    const stepPx = cost * (1 - item.step_drop / 100);
+    const dropOk = item.step_drop > 0 ? (item.close <= stepPx) : true;
+    const effBuyPx = item.step_drop > 0 ? Math.min(item.px_add, stepPx) : item.px_add;
+
+    let hasRearmed = true, cdOk = true, cdLeft = 0;
+    if (lastDate) {{
+      const after = item.history.filter(h => h[0] > lastDate);
+      hasRearmed = after.some(h => h[1] > item.add_th);
+      cdOk = after.length >= item.cooldown;
+      cdLeft = Math.max(0, item.cooldown - after.length);
+    }}
+
+    if (item.pct >= item.tp_trigger && item.close > cost) {{
+      status = "开始止盈";
+    }} else if (item.pct <= item.add_th && hasRearmed && cdOk && dropOk) {{
+      status = "可加仓";
+    }} else {{
+      status = "暂停不动";
+    }}
+
+    if (!lastDate) {{
+      buyRef = `≤ ${{effBuyPx.toFixed(d)}} (未填日期,按${{item.add_th}}%计)`;
+    }} else if (!hasRearmed) {{
+      buyRef = `需先站上${{item.add_th}}%武装 (≤${{effBuyPx.toFixed(d)}})`;
+    }} else if (!cdOk) {{
+      buyRef = `冷却剩${{cdLeft}}日 (≤${{effBuyPx.toFixed(d)}})`;
+    }} else {{
+      buyRef = `≤ ${{effBuyPx.toFixed(d)}} (已武装)`;
+    }}
+
+    tpRef = item.tp_prices.map(t => `${{t.pct}}%≥${{Math.max(t.px, cost).toFixed(d)}}`).join(" ｜ ");
+  }}
+
+  return {{ status, pnl, pnlStr, buyRef, tpRef }};
+}}
+
+function evalUS(item, saved) {{
+  const cost = parseFloat(saved?.cost);
+  const d = item.dec;
+  const hasCost = !isNaN(cost) && cost > 0;
+
+  let status, pnl = null, pnlStr = "-", buyRef, tpRef;
+
+  if (!hasCost) {{
+    if (item.pct <= item.buy_th) status = "可以抄底";
+    else if (item.pct >= item.tp_trigger) status = "逐步止盈";
+    else status = "正常持有";
+
+    buyRef = item.buy_prices.map(b => `${{b.pct}}%≤${{b.px.toFixed(d)}}`).join(" ｜ ");
+    tpRef = item.tp_prices.map(t => `${{t.pct}}%≥${{t.px.toFixed(d)}}`).join(" ｜ ");
+  }} else {{
+    pnl = (item.close / cost - 1) * 100;
+    pnlStr = (pnl >= 0 ? "+" : "") + pnl.toFixed(2) + "%";
+    const stepPx = cost * (1 - item.step_drop / 100);
+
+    if (item.pct >= item.tp_trigger && item.close > cost) status = "逐步止盈";
+    else if (item.pct <= item.buy_th && item.close <= stepPx) status = "可以抄底";
+    else status = "正常持有";
+
+    buyRef = `阶梯≤${{stepPx.toFixed(d)}}(-${{item.step_drop}}%) ｜ ` +
+             item.buy_prices.map(b => `${{b.pct}}%≤${{b.px.toFixed(d)}}`).join(" ｜ ");
+    tpRef = item.tp_prices.map(t => `${{t.pct}}%≥${{Math.max(t.px, cost).toFixed(d)}}`).join(" ｜ ");
+  }}
+
+  return {{ status, pnl, pnlStr, buyRef, tpRef }};
+}}
+
+function renderAll() {{
+  const positions = loadPositions();
+  const actions = [];
+
+  // 渲染 A股 & 中概
+  let cnHtml = "";
+  for (const item of DATA.cn) {{
+    const saved = positions[item.key] || {{ cost: "", date: "" }};
+    const res = evalCN(item, saved);
+    if (res.status !== "暂停不动") actions.push(`<b>${{item.name}}</b>：${{res.status}}（现价 ${{item.close.toFixed(item.dec)}}，分位 ${{item.pct.toFixed(2)}}%）`);
+
+    const [bStyle, bLabel] = BADGES[res.status];
+    const biasColor = item.bias >= 0 ? "#d93025" : "#188038";
+    const pnlColor = res.pnl === null ? "#5f6368" : (res.pnl >= 0 ? "#d93025" : "#188038");
+    const step = item.dec === 3 ? "0.001" : "0.01";
+
+    cnHtml += `
+      <tr>
+        <td><b>${{item.name}}</b><div class="sub">${{item.key}}</div></td>
+        <td><span class="badge" style="${{bStyle}}">${{bLabel}}</span></td>
+        <td><b>${{item.close.toFixed(item.dec)}}</b><div class="sub">${{item.date}}</div></td>
+        <td style="color:${{biasColor}};font-weight:600;">${{item.bias >= 0 ? "+" : ""}}${{item.bias.toFixed(2)}}%</td>
+        <td><b>${{item.pct.toFixed(2)}}%</b><div class="sub">${{item.start_th}}%启 / ${{item.add_th}}%停</div></td>
+        <td>
+          <div class="cost-box">
+            <div class="inp-row">
+              <input type="number" step="${{step}}" placeholder="空仓" value="${{saved.cost || ''}}"
+                     onchange="savePosition('${{item.key}}','cost',this.value)">
+              ${{saved.cost ? `<button class="clear-btn" onclick="clearPosition('${{item.key}}')">清</button>` : ""}}
+            </div>
+            <input type="date" value="${{saved.date || ''}}"
+                   onchange="savePosition('${{item.key}}','date',this.value)">
+          </div>
+        </td>
+        <td style="color:${{pnlColor}};font-weight:600;">${{res.pnlStr}}</td>
+        <td>${{res.buyRef}}</td>
+        <td>${{res.tpRef}}</td>
+      </tr>`;
+  }}
+  document.getElementById("cn-tbody").innerHTML = cnHtml;
+
+  // 渲染 美股
+  let usHtml = "";
+  for (const item of DATA.us) {{
+    const saved = positions[item.key] || {{ cost: "" }};
+    const res = evalUS(item, saved);
+    if (res.status !== "正常持有") actions.push(`<b>${{item.name}}</b>：${{res.status}}（现价 ${{item.close.toFixed(item.dec)}}，分位 ${{item.pct.toFixed(2)}}%）`);
+
+    const [bStyle, bLabel] = BADGES[res.status];
+    const biasColor = item.bias >= 0 ? "#d93025" : "#188038";
+    const pnlColor = res.pnl === null ? "#5f6368" : (res.pnl >= 0 ? "#d93025" : "#188038");
+
+    usHtml += `
+      <tr>
+        <td><b>${{item.name}}</b><div class="sub">${{item.key}}</div></td>
+        <td><span class="badge" style="${{bStyle}}">${{bLabel}}</span></td>
+        <td><b>${{item.close.toFixed(item.dec)}}</b><div class="sub">${{item.date}}</div></td>
+        <td style="color:${{biasColor}};font-weight:600;">${{item.bias >= 0 ? "+" : ""}}${{item.bias.toFixed(2)}}%</td>
+        <td><b>${{item.pct.toFixed(2)}}%</b><div class="sub">≤${{item.buy_th}}%抄底 / ≥${{item.tp_trigger}}%止盈</div></td>
+        <td>
+          <div class="inp-row">
+            <input type="number" step="0.01" placeholder="空仓" value="${{saved.cost || ''}}"
+                   onchange="savePosition('${{item.key}}','cost',this.value)">
+            ${{saved.cost ? `<button class="clear-btn" onclick="clearPosition('${{item.key}}')">清</button>` : ""}}
+          </div>
+        </td>
+        <td style="color:${{pnlColor}};font-weight:600;">${{res.pnlStr}}</td>
+        <td>${{res.buyRef}}</td>
+        <td>${{res.tpRef}}</td>
+      </tr>`;
+  }}
+  document.getElementById("us-tbody").innerHTML = usHtml;
+
+  // 渲染顶部横幅
+  const banner = document.getElementById("banner");
+  if (actions.length > 0) {{
+    banner.style.background = "#fff4e5";
+    banner.style.borderLeft = "4px solid #f9ab00";
+    banner.innerHTML = "⚡ 今日需关注：" + actions.join(" &nbsp;|&nbsp; ");
+  }} else {{
+    banner.style.background = "#f1f3f4";
+    banner.style.borderLeft = "4px solid #bdc1c6";
+    banner.innerHTML = "✅ 今日 7 只 ETF 均无操作信号，按兵不动即可。";
+  }}
+}}
+
+renderAll();
+</script>
 </body>
 </html>
 """
@@ -394,50 +470,18 @@ def main():
     except Exception:
         bs_ok = False
 
-    cn_records = [evaluate_cn_target(cfg, bs_ok) for cfg in CN_WATCHLIST]
-
+    cn_data = [build_cn_payload(cfg, bs_ok) for cfg in CN_WATCHLIST]
     if bs_ok:
         bs.logout()
 
-    us_records = [evaluate_us_target(cfg) for cfg in US_WATCHLIST]
+    us_data = [build_us_payload(cfg) for cfg in US_WATCHLIST]
 
     bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
-    html = render_html(cn_records, us_records, bj_now)
+    html = render_html(cn_data, us_data, bj_now)
     with open("index.html", "w", encoding="utf-8") as f:
         f.write(html)
 
-    md_lines = [
-        f"### 中美七大 ETF 收盘偏离分位监控（{bj_now} 北京时间）",
-        "",
-        "#### 一、A股与中概 ETF（50% / 80% / 90% 波段止盈）",
-        "| ETF | 状态 | 收盘价 | 偏离率 | 分位 | 实盘均价 | 浮盈亏 | 加仓参考价 | 止盈参考价 |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
-    ]
-    for r in cn_records:
-        md_lines.append(
-            f"| {r['name']} | **{r['status']}** | {r['close']} ({r['date']}) | {r['bias_str']} | "
-            f"{r['pct_str']} | {r['cost']} | {r['pnl_str']} | {r['buy_ref']} | {r['tp_ref']} |"
-        )
-
-    md_lines += [
-        "",
-        "#### 二、美股宽基 ETF（80% / 90% 逐步止盈）",
-        "| ETF | 状态 | 收盘价 | 偏离率 | 分位 | 实盘均价 | 浮盈亏 | 抄底/加仓参考价 | 止盈参考价 |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
-    ]
-    for r in us_records:
-        md_lines.append(
-            f"| {r['name']} | **{r['status']}** | {r['close']} ({r['date']}) | {r['bias_str']} | "
-            f"{r['pct_str']} | {r['cost']} | {r['pnl_str']} | {r['buy_ref']} | {r['tp_ref']} |"
-        )
-
-    md_text = "\n".join(md_lines)
-    print(md_text)
-
-    summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary_file:
-        with open(summary_file, "a", encoding="utf-8") as f:
-            f.write(md_text + "\n")
+    print(f"已生成可交互监控页面 index.html（{bj_now} 北京时间）")
 
 
 if __name__ == "__main__":
